@@ -40,11 +40,15 @@ const TIMESTAMP_OFFSET = 16;
 const IS_PLAYING_OFFSET = 24;
 const BPM_OFFSET = 28;
 const LOOP_COUNT_OFFSET = 32;
-// 4 × Uint32 = one bit per MIDI pitch: the pitches this transport is holding
-// Open right now. Published rather than re-derived on the main thread, which
-// Cannot know what was attacked — only what the note data would imply.
+// 16 channels × 4 Uint32 = one bit per MIDI pitch per channel: the pitches this
+// Transport is holding open right now, channel `c` pitch `p` at word
+// `c * 4 + (p >> 5)`, bit `p & 31`. Per channel, so a host can show one voice's
+// Keys apart from the others'. Published rather than re-derived on the main
+// Thread, which cannot know what was attacked — only what the note data would
+// Imply.
 const SOUNDING_MASK_OFFSET = 36;
-const SOUNDING_MASK_WORDS = 4;
+const SOUNDING_MASK_WORDS_PER_CHANNEL = 4;
+const SOUNDING_MASK_WORDS = 16 * SOUNDING_MASK_WORDS_PER_CHANNEL;
 const STATE_READ = 1;
 const STATE_WRITING = 2;
 const STATE_WRITTEN = 3;
@@ -107,6 +111,7 @@ export type EngineCommand =
     | { type: "engine:stop" }
     | { type: "engine:seek"; pulse: number }
     | { type: "engine:updateNotes"; notes: WorkletNote[] }
+    | { type: "engine:cutNotes"; ids: number[] }
     | { type: "engine:updateBpm"; bpm: number }
     | {
           type: "engine:updateLoop";
@@ -188,7 +193,10 @@ export class TransportScheduler {
     // A zero-length note (a drum one-shot) never enters: it is dispatched and
     // Gone, owes no note-off, and has no sustain for an edit to strand or for a
     // Key to show.
-    private readonly openNotes = new Map<number, number>();
+    private readonly openNotes = new Map<
+        number,
+        { midi: number; channel: number }
+    >();
     // One-shot preview hits (previewer.ts's drumkit audition), overlaid on top
     // of the live composition. Never re-populated on loop wrap, unlike `notes`
     // — each entry is spliced out the moment its noteOff fires, so a bar plays
@@ -311,7 +319,11 @@ export class TransportScheduler {
                     0,
                     { time: 0 }
                 );
-                if (n.durationPulses > 0) this.openNotes.set(n.id, n.midi);
+                if (n.durationPulses > 0)
+                    this.openNotes.set(n.id, {
+                        midi: n.midi,
+                        channel: n.channel
+                    });
             }
         }
     }
@@ -486,7 +498,10 @@ export class TransportScheduler {
                                 { time: 0 }
                             );
                             if (n.durationPulses > 0)
-                                this.openNotes.set(n.id, n.midi);
+                                this.openNotes.set(n.id, {
+                                    midi: n.midi,
+                                    channel: n.channel
+                                });
                         }
                         continue;
                     }
@@ -496,6 +511,38 @@ export class TransportScheduler {
 
                 for (const old of oldById.values()) {
                     if (this.openNotes.has(old.id)) strand(old);
+                }
+                return;
+            }
+            case "engine:cutNotes": {
+                // Notes something has REPLACED, rather than edited: whatever voice
+                // They hold stops now. An edit lets the rendition under way ring
+                // To its written end (the phantom, above); a note recorded over
+                // Another takes its place, and the one it covers must not sound
+                // Under it. Sent ahead of the push that changes or drops them, so
+                // That push finds them closed and parks no phantom.
+                for (const id of cmd.ids) {
+                    const open = this.openNotes.get(id);
+                    if (open !== undefined) {
+                        synth.processMessage(
+                            [noteOffByte(open.channel), open.midi],
+                            0,
+                            { time: 0 }
+                        );
+                        this.openNotes.delete(id);
+                    }
+                    for (let i = this.phantomNotes.length - 1; i >= 0; i--) {
+                        const p = this.phantomNotes[i];
+                        if (p.id !== id) continue;
+                        synth.processMessage(
+                            [noteOffByte(p.channel), p.midi],
+                            0,
+                            {
+                                time: 0
+                            }
+                        );
+                        this.phantomNotes.splice(i, 1);
+                    }
                 }
                 return;
             }
@@ -684,7 +731,10 @@ export class TransportScheduler {
             // `mixClicks` writes it after the block is rendered.
             for (const c of this.clicks) {
                 if (c.pulse >= p0 && c.pulse < segmentEnd) {
-                    this.triggerClick(c.accent, pulseToSampleInSegment(c.pulse));
+                    this.triggerClick(
+                        c.accent,
+                        pulseToSampleInSegment(c.pulse)
+                    );
                 }
             }
             // Phantom noteOffs: deleted-while-playing notes whose voice is still alive.
@@ -781,7 +831,11 @@ export class TransportScheduler {
                             time: 0
                         }
                     );
-                    if (e.noteId !== null) this.openNotes.set(e.noteId, e.midi);
+                    if (e.noteId !== null)
+                        this.openNotes.set(e.noteId, {
+                            midi: e.midi,
+                            channel: e.channel
+                        });
                 } else if (e.typeRank === TYPE_NOTE_OFF) {
                     synth.processMessage([noteOffByte(e.channel), e.midi], 0, {
                         time: 0
@@ -983,15 +1037,17 @@ export class TransportScheduler {
             isPlaying: this.isPlaying,
             bpm: this.bpm,
             loopCount: this.loopCount,
-            /* A plain array: the receiving end reads six numbers at rAF, and a
-               transferable would have to be handed back to be reused. */
+            /* A plain array: the receiving end reads it at rAF, only when it
+               changed, and a transferable would have to be handed back to be
+               reused. */
             soundingMask: Array.from(this.soundingMask)
         });
     }
 
     /**
      * Fills `soundingMask` with the pitches currently being held, one bit each
-     * — what the keyboard lane lights up. Both sources count, because both are
+     * per channel — what the keyboard lanes light up, all voices or one. Both
+     * sources count, because both are
      * audible: the notes whose voice is open, and the phantoms, which are open
      * voices too — a rendition spared by an edit is still sounding, and the key
      * it holds is still down.
@@ -1004,11 +1060,16 @@ export class TransportScheduler {
      */
     private computeSoundingMask(): void {
         for (let w = 0; w < SOUNDING_MASK_WORDS; w++) this.soundingMask[w] = 0;
-        for (const midi of this.openNotes.values()) {
-            this.soundingMask[midi >> 5] |= 1 << (midi & 31);
+        const mark = (channel: number, midi: number): void => {
+            this.soundingMask[
+                (channel & 0x0f) * SOUNDING_MASK_WORDS_PER_CHANNEL + (midi >> 5)
+            ] |= 1 << (midi & 31);
+        };
+        for (const open of this.openNotes.values()) {
+            mark(open.channel, open.midi);
         }
         for (const p of this.phantomNotes) {
-            this.soundingMask[p.midi >> 5] |= 1 << (p.midi & 31);
+            mark(p.channel, p.midi);
         }
     }
 }
