@@ -40,7 +40,7 @@ const TIMESTAMP_OFFSET = 16;
 const IS_PLAYING_OFFSET = 24;
 const BPM_OFFSET = 28;
 const LOOP_COUNT_OFFSET = 32;
-// 16 channels × 4 Uint32 = one bit per MIDI pitch per channel: the pitches this
+// 32 channels × 4 Uint32 = one bit per MIDI pitch per channel: the pitches this
 // Transport is holding open right now, channel `c` pitch `p` at word
 // `c * 4 + (p >> 5)`, bit `p & 31`. Per channel, so a host can show one voice's
 // Keys apart from the others'. Published rather than re-derived on the main
@@ -48,7 +48,11 @@ const LOOP_COUNT_OFFSET = 32;
 // Imply.
 const SOUNDING_MASK_OFFSET = 36;
 const SOUNDING_MASK_WORDS_PER_CHANNEL = 4;
-const SOUNDING_MASK_WORDS = 16 * SOUNDING_MASK_WORDS_PER_CHANNEL;
+// Two ports' worth: a game palette holds 24 instruments, each on a channel of
+// Its own, plus the preview channel.
+const SOUNDING_MASK_CHANNELS = 32;
+const SOUNDING_MASK_WORDS =
+    SOUNDING_MASK_CHANNELS * SOUNDING_MASK_WORDS_PER_CHANNEL;
 const STATE_READ = 1;
 const STATE_WRITING = 2;
 const STATE_WRITTEN = 3;
@@ -58,6 +62,9 @@ const noteOnByte = (channel: number) =>
     MIDIMessageTypes.noteOn | (channel & 0x0f);
 const noteOffByte = (channel: number) =>
     MIDIMessageTypes.noteOff | (channel & 0x0f);
+// A status byte names one of 16 channels; past them, `processMessage` takes the
+// Port the channel sits on as its offset (channel 17 = channel 1 of port 16).
+const portOffset = (channel: number) => channel & ~0x0f;
 
 /**
  * Transport state as published on the port, for a host that could not allocate
@@ -265,9 +272,13 @@ export class TransportScheduler {
      *  phantomNotes gets on wrap) — cheaper than tracking which ones fired. */
     private clearOverlay(synth: SpessaSynthProcessor): void {
         for (const n of this.overlayNotes) {
-            synth.processMessage([noteOffByte(n.channel), n.midi], 0, {
-                time: 0
-            });
+            synth.processMessage(
+                [noteOffByte(n.channel), n.midi],
+                portOffset(n.channel),
+                {
+                    time: 0
+                }
+            );
         }
         this.overlayNotes.length = 0;
     }
@@ -282,9 +293,13 @@ export class TransportScheduler {
         for (let i = this.phantomNotes.length - 1; i >= 0; i--) {
             const p = this.phantomNotes[i];
             if (p.channel !== channel || p.midi !== midi) continue;
-            synth.processMessage([noteOffByte(p.channel), p.midi], 0, {
-                time: 0
-            });
+            synth.processMessage(
+                [noteOffByte(p.channel), p.midi],
+                portOffset(p.channel),
+                {
+                    time: 0
+                }
+            );
             this.phantomNotes.splice(i, 1);
         }
     }
@@ -316,7 +331,7 @@ export class TransportScheduler {
             ) {
                 synth.processMessage(
                     [noteOnByte(n.channel), n.midi, n.vel],
-                    0,
+                    portOffset(n.channel),
                     { time: 0 }
                 );
                 if (n.durationPulses > 0)
@@ -494,7 +509,7 @@ export class TransportScheduler {
                         ) {
                             synth.processMessage(
                                 [noteOnByte(n.channel), n.midi, n.vel],
-                                0,
+                                portOffset(n.channel),
                                 { time: 0 }
                             );
                             if (n.durationPulses > 0)
@@ -526,7 +541,7 @@ export class TransportScheduler {
                     if (open !== undefined) {
                         synth.processMessage(
                             [noteOffByte(open.channel), open.midi],
-                            0,
+                            portOffset(open.channel),
                             { time: 0 }
                         );
                         this.openNotes.delete(id);
@@ -536,7 +551,7 @@ export class TransportScheduler {
                         if (p.id !== id) continue;
                         synth.processMessage(
                             [noteOffByte(p.channel), p.midi],
-                            0,
+                            portOffset(p.channel),
                             {
                                 time: 0
                             }
@@ -826,7 +841,7 @@ export class TransportScheduler {
                     this.releasePhantomsOn(e.channel, e.midi, synth);
                     synth.processMessage(
                         [noteOnByte(e.channel), e.midi, e.vel],
-                        0,
+                        portOffset(e.channel),
                         {
                             time: 0
                         }
@@ -837,9 +852,13 @@ export class TransportScheduler {
                             channel: e.channel
                         });
                 } else if (e.typeRank === TYPE_NOTE_OFF) {
-                    synth.processMessage([noteOffByte(e.channel), e.midi], 0, {
-                        time: 0
-                    });
+                    synth.processMessage(
+                        [noteOffByte(e.channel), e.midi],
+                        portOffset(e.channel),
+                        {
+                            time: 0
+                        }
+                    );
                     if (e.noteId !== null) this.openNotes.delete(e.noteId);
                 }
                 // LOOP_END is handled by exiting the inner walk; the outer while
@@ -867,9 +886,13 @@ export class TransportScheduler {
                 // Any phantom whose planned end was *past* loopEnd didn't fire above;
                 // Release it now so it doesn't leak into the next iteration.
                 for (const p of this.phantomNotes) {
-                    synth.processMessage([noteOffByte(p.channel), p.midi], 0, {
-                        time: 0
-                    });
+                    synth.processMessage(
+                        [noteOffByte(p.channel), p.midi],
+                        portOffset(p.channel),
+                        {
+                            time: 0
+                        }
+                    );
                 }
                 this.phantomNotes.length = 0;
                 // A preview bar shorter than the loop it was overlaid on would
@@ -1062,7 +1085,9 @@ export class TransportScheduler {
         for (let w = 0; w < SOUNDING_MASK_WORDS; w++) this.soundingMask[w] = 0;
         const mark = (channel: number, midi: number): void => {
             this.soundingMask[
-                (channel & 0x0f) * SOUNDING_MASK_WORDS_PER_CHANNEL + (midi >> 5)
+                (channel % SOUNDING_MASK_CHANNELS) *
+                    SOUNDING_MASK_WORDS_PER_CHANNEL +
+                    (midi >> 5)
             ] |= 1 << (midi & 31);
         };
         for (const open of this.openNotes.values()) {
